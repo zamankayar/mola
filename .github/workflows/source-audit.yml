@@ -1,0 +1,47 @@
+name: Isolated source audit build
+on:
+  push:
+    branches: [audit/source-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      NO_GS: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Source and binary inventory
+        run: |
+          mkdir -p out
+          git log --all --stat > out/history.txt
+          git ls-files | grep -E '\.(aar|jar|so|apk|dex)$' | while read -r f; do sha256sum "$f"; done > out/binaries.txt
+          git grep -nEi 'Runtime\.getRuntime|ProcessBuilder|DexClassLoader|addJavascriptInterface|REQUEST_INSTALL_PACKAGES|AccessibilityService|https?://' -- '*.java' '*.kt' '*.xml' > out/review-candidates.txt || true
+      - name: Build and dependency inventory
+        run: |
+          bash gradlew :fermata:dependencies --configuration autoDebugRuntimeClasspath > out/dependencies.txt
+          bash gradlew verifyWebOnlyProductionGraph :fermata:packageAutoDebugUniversalApk --console=plain
+          cp fermata/build/outputs/apk_from_bundle/autoDebug/*-universal.apk out/
+          sha256sum out/*.apk > out/sha256.txt
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs out/*.apk > out/signature.txt
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions out/*.apk > out/permissions.txt
+          python3 scripts/verify_security_apk.py out/*.apk --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" --output out/security-apk-check.json
+      - name: Unit tests and lint
+        run: bash gradlew :tv:testMobileDebugUnitTest :web:testMobileDebugUnitTest :fermata:testMobileDebugUnitTest :fermata:testAutoDebugUnitTest :fermata:lintAutoDebug --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mola-source-audit
+          path: out/
